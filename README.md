@@ -29,6 +29,23 @@ await orders.update(created['id']!, {'status': 'paid'});
 await orders.delete(created['id']!);
 ```
 
+## Counts, drafts, files and changes
+
+```dart
+final paid = await orders.where(eq('status', 'paid')).count(); // paid.count, paid.exact
+
+final draft = await orders.drafts.create(recordId: 7, values: {'status': 'paid'});
+await orders.drafts.schedule(draft.id, DateTime.utc(2027, 1, 1, 9));
+await orders.drafts.publish(draft.id, version: draft.version);
+
+final file = await cms.files('conn_123').upload(bytes, contentType: 'image/png', name: 'logo.png');
+
+// Changes made through the gateway (not direct database changes). Polls every 2 seconds.
+await for (final change in cms.changes()) {
+  print('${change.seq} ${change.event}');
+}
+```
+
 ## Errors
 
 Every failure throws `SethuApiError` with a stable `code`:

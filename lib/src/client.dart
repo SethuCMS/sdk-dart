@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:http/http.dart' as http;
 
+import 'changes.dart';
 import 'collection.dart';
 import 'errors.dart';
+import 'files.dart';
 import 'http_client.dart';
 
 /// The entry point of the SDK.
@@ -32,6 +36,25 @@ class SethuClient {
 
   Collection collection(String connectionId, String name) =>
       Collection(_http, connectionId, name);
+
+  /// Files of one connection: upload and delete.
+  Files files(String connectionId) => Files(_http, connectionId);
+
+  /// Follows changes made through the gateway (polls `/v1/changes`).
+  /// See [followChanges] for how resuming and gaps work.
+  Stream<Change> changes({
+    int? since,
+    Duration pollInterval = const Duration(seconds: 2),
+    int limit = 100,
+    void Function()? onGap,
+  }) =>
+      followChanges(
+        _http,
+        since: since,
+        pollInterval: pollInterval,
+        limit: limit,
+        onGap: onGap,
+      );
 
   Future<List<Map<String, Object?>>> connections() async =>
       _list(await _http.request('GET', '/v1/connections'));

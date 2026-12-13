@@ -25,6 +25,62 @@ class ListResult {
   final List<String> notes;
 }
 
+/// How many records match. [exact] is false when counting stopped at the cap ("at least").
+class CountResult {
+  const CountResult({required this.count, required this.exact});
+  final int count;
+  final bool exact;
+}
+
+/// An unpublished edit, kept by the gateway until it is published.
+class Draft {
+  const Draft({
+    required this.id,
+    required this.recordId,
+    required this.values,
+    required this.version,
+    required this.status,
+    this.createdAt,
+    this.updatedAt,
+    this.publishAt,
+    this.scheduleError,
+  });
+
+  factory Draft.fromJson(Map<String, Object?> json) => Draft(
+        id: json['id'].toString(),
+        recordId: json['recordId']?.toString(),
+        values: json['values'] is Map<String, Object?>
+            ? json['values']! as Map<String, Object?>
+            : <String, Object?>{},
+        version: (json['version'] as num?)?.toInt() ?? 0,
+        status: json['status']?.toString() ?? 'draft',
+        createdAt: json['createdAt'] as String?,
+        updatedAt: json['updatedAt'] as String?,
+        publishAt: json['publishAt'] as String?,
+        scheduleError: json['scheduleError'] as String?,
+      );
+
+  final String id;
+
+  /// The record this draft changes, or null when it will create a new one.
+  final String? recordId;
+  final RecordData values;
+
+  /// Send this back when publishing, so a stale draft is refused.
+  final int version;
+
+  /// draft, publishing, published or discarded.
+  final String status;
+  final String? createdAt;
+  final String? updatedAt;
+
+  /// When a scheduled publish will happen (UTC, ISO text). Set only while one is waiting.
+  final String? publishAt;
+
+  /// Why the last scheduled publish did not happen.
+  final String? scheduleError;
+}
+
 String _enc(Object value) => Uri.encodeComponent(value.toString());
 
 /// One collection of one connection. Create it with `client.collection(connectionId, name)`.
@@ -35,6 +91,36 @@ class Collection {
 
   final ApiHttp _http;
   final String _base;
+
+  /// Drafts of this collection: edits that are not in the database until published.
+  Drafts get drafts =>
+      Drafts._(_http, _base.replaceFirst(RegExp(r'/records$'), '/drafts'));
+
+  /// Counts the records you may see. Capped (default 1000, at most 10000), so a huge
+  /// table answers `exact: false` quickly instead of being walked.
+  Future<CountResult> count({int? max}) => _runCount(const [], max);
+
+  Future<CountResult> _runCount(List<Filter> filters, int? max) async {
+    if (max != null && max < 1) {
+      throw RangeError('max must be a whole number of at least 1');
+    }
+    final body = await _http.request(
+      'GET',
+      _base.replaceFirst(RegExp(r'/records$'), '/count'),
+      query: {
+        'filter': filters.isEmpty
+            ? null
+            : jsonEncode(filters.length == 1 ? filters.first : and(filters)),
+        'max': max?.toString(),
+      },
+    );
+    final data = body is Map<String, Object?> ? body['data'] : null;
+    final map = data is Map<String, Object?> ? data : const <String, Object?>{};
+    return CountResult(
+      count: (map['count'] as num?)?.toInt() ?? 0,
+      exact: map['exact'] == true,
+    );
+  }
 
   QueryBuilder query() => QueryBuilder._(this, const _State());
 
@@ -201,6 +287,10 @@ class QueryBuilder {
         _state.copy(cursor: cursor, clearCursor: cursor == null),
       );
 
+  /// Counts the matching records (capped; see [Collection.count]).
+  Future<CountResult> count({int? max}) =>
+      _collection._runCount(_state.filters, max);
+
   /// Fetches one page.
   Future<ListResult> list() => _collection._runList(_state);
 
@@ -240,4 +330,81 @@ String _newKey() {
       .map((b) => b.toRadixString(16).padLeft(2, '0'))
       .join();
   return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+}
+
+/// Draft actions for one collection. Get it with `collection.drafts`.
+class Drafts {
+  Drafts._(this._http, this._base);
+
+  final ApiHttp _http;
+  final String _base;
+
+  String _one(String draftId) => '$_base/${_enc(draftId)}';
+
+  Draft _draft(Object? body) {
+    final data = body is Map<String, Object?> ? body['data'] : null;
+    return Draft.fromJson(
+      data is Map<String, Object?> ? data : <String, Object?>{},
+    );
+  }
+
+  /// Starts a draft: pass [recordId] to change a record, or leave it out to draft a new one.
+  Future<Draft> create({
+    Object? recordId,
+    RecordData values = const {},
+    String? idempotencyKey,
+  }) async =>
+      _draft(
+        await _http.request(
+          'POST',
+          _base,
+          body: {
+            if (recordId != null) 'recordId': recordId.toString(),
+            'values': values,
+          },
+          idempotencyKey: idempotencyKey ?? _newKey(),
+        ),
+      );
+
+  /// Publishes this draft by itself at a later time. The time must be in the future and
+  /// at most 366 days ahead. A gateway that runs serverless refuses (`CAPABILITY_UNSUPPORTED`).
+  /// If publishing fails later, nothing is published and the draft's `scheduleError` says why.
+  Future<Draft> schedule(String draftId, DateTime publishAt) async => _draft(
+        await _http.request(
+          'PUT',
+          '${_one(draftId)}/schedule',
+          body: {'publishAt': publishAt.toUtc().toIso8601String()},
+        ),
+      );
+
+  /// Cancels a scheduled publish, or clears the note about a failed one.
+  Future<Draft> cancelSchedule(String draftId) async =>
+      _draft(await _http.request('DELETE', '${_one(draftId)}/schedule'));
+
+  /// Writes the draft to the database now. Pass the draft's [version] so a stale draft is refused.
+  Future<({Draft draft, RecordData record})> publish(
+    String draftId, {
+    required int version,
+    bool force = false,
+    String? idempotencyKey,
+  }) async {
+    final body = await _http.request(
+      'POST',
+      '${_one(draftId)}/publish',
+      body: {'version': version, if (force) 'force': true},
+      idempotencyKey: idempotencyKey ?? _newKey(),
+    );
+    final data = body is Map<String, Object?> ? body['data'] : null;
+    final map = data is Map<String, Object?> ? data : const <String, Object?>{};
+    return (
+      draft: Draft.fromJson(
+        map['draft'] is Map<String, Object?>
+            ? map['draft']! as Map<String, Object?>
+            : <String, Object?>{},
+      ),
+      record: map['record'] is Map<String, Object?>
+          ? map['record']! as Map<String, Object?>
+          : <String, Object?>{},
+    );
+  }
 }

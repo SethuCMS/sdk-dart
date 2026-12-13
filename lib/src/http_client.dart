@@ -71,12 +71,24 @@ class ApiHttp {
     Map<String, String?> query = const {},
     Object? body,
     String? idempotencyKey,
+    List<int>? bytes,
+    String? contentType,
+    Map<String, String> headers = const {},
   }) async {
     // Only reads are retried. A retried write could happen twice.
     final attempts = method == 'GET' ? maxRetries + 1 : 1;
     for (var attempt = 1;; attempt++) {
       try {
-        return await _send(method, path, query, body, idempotencyKey);
+        return await _send(
+          method,
+          path,
+          query,
+          body,
+          idempotencyKey,
+          bytes,
+          contentType,
+          headers,
+        );
       } on SethuApiError catch (error) {
         if (attempt >= attempts || !_isRetryable(error)) rethrow;
         await _sleep(_backoff(attempt, error));
@@ -90,6 +102,9 @@ class ApiHttp {
     Map<String, String?> query,
     Object? body,
     String? idempotencyKey,
+    List<int>? bytes,
+    String? contentType,
+    Map<String, String> extraHeaders,
   ) async {
     final params = {
       for (final entry in query.entries)
@@ -108,7 +123,13 @@ class ApiHttp {
       request.headers['Authorization'] =
           'Bearer $bearer'; // a header, never the URL
     }
-    if (body != null) {
+    request.headers.addAll(extraHeaders);
+    if (bytes != null) {
+      // A raw file: sent as is, with the type the caller names.
+      request.headers['Content-Type'] =
+          contentType ?? 'application/octet-stream';
+      request.bodyBytes = bytes;
+    } else if (body != null) {
       request.headers['Content-Type'] = 'application/json';
       request.body = jsonEncode(body);
     }
@@ -171,6 +192,9 @@ class ApiHttp {
       milliseconds: (base * (0.5 + _random.nextDouble() / 2)).round(),
     );
   }
+
+  /// Waits; tests replace the wait so they run instantly.
+  Future<void> pause(Duration duration) => _sleep(duration);
 
   void close() => _client.close();
 }
